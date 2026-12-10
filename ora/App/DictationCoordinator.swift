@@ -58,12 +58,14 @@
 //  the final transcription never depends on the preview loop. See
 //  `docs/2026-06-10-streaming-live-preview-spec.md` §5.3.
 //
-//  With "Save recordings" on, every recording that passes the too-short
-//  guard is saved to `HistoryStore` (audio written in the background,
-//  never on the paste path): text + success on a transcript, failed —
-//  audio kept for Regenerate — on an error, removed on cancel or an
-//  empty result. `regenerate(entryID:modelId:)` re-transcribes a saved
-//  entry without pasting.
+//  With "Save recordings" on, a recording of ≥ 1 s is never lost: it
+//  is saved to `HistoryStore` (audio written in the background, never
+//  on the paste path) as success with its text, or as failed — audio
+//  kept for Regenerate — on an error, an empty transcript (after one
+//  retry and the live-preview fallback; a pill says so), or a cancel
+//  (ESC). Only sub-second taps may be dropped.
+//  `regenerate(entryID:modelId:)` re-transcribes a saved entry without
+//  pasting.
 //
 //  See `docs/2026-04-09-m6-dictation-coordinator-design.md` for the
 //  full transitions table, the rationale for each design decision,
@@ -83,6 +85,7 @@ import AppKit
 import AVFoundation
 import Foundation
 import Observation
+import os
 
 @MainActor
 @Observable
@@ -610,8 +613,13 @@ final class DictationCoordinator {
             let buffer = try await recorder.stop()
 
             // Re-check after the await: cancel() may have fired while
-            // the engine was flushing its last buffer.
-            guard Self.stopTailMayProceed(from: state) else { return }
+            // the engine was flushing its last buffer. This tail owns
+            // the audio (cancel's own stop() finds no session), so it
+            // must keep a real recording rather than drop it.
+            guard Self.stopTailMayProceed(from: state) else {
+                keepUntranscribedRecording(buffer, reason: "cancelled during stop")
+                return
+            }
 
             // Too-short recordings (< 0.3 s) contain no usable speech
             // and are below Parakeet's 0.3 s minimum. Treat them the
@@ -619,6 +627,7 @@ final class DictationCoordinator {
             // errors are no longer silent, so this guard matters.)
             let durationSeconds = Double(buffer.frameLength) / Recorder.targetSampleRate
             if durationSeconds < 0.3 {
+                Self.log.notice("dictation too short (\(durationSeconds, format: .fixed(precision: 2))s); dropped")
                 transition(to: .idle)
                 return
             }
@@ -650,9 +659,10 @@ final class DictationCoordinator {
 
     // MARK: - Cancel
 
-    /// Aborts the current dictation. Drops the recording buffer (no
-    /// transcribe), cancels any in-flight transcribe task (no paste,
-    /// no success chime), and returns the overlay to idle. Idempotent;
+    /// Aborts the current dictation. Nothing is transcribed or pasted
+    /// (a ≥ 1 s recording is still kept in History as failed), cancels
+    /// any in-flight transcribe task (no paste, no success chime), and
+    /// returns the overlay to idle. Idempotent;
     /// no-op from `.idle` and `.error`.
     ///
     /// Called from the ESC key monitor and the overlay's hover-cancel
@@ -667,12 +677,15 @@ final class DictationCoordinator {
 
         switch state {
         case .recording:
-            // The buffer is returned but intentionally dropped. stop()
-            // is the only way to tear down the AVAudioEngine tap, so
-            // we fire-and-forget it even though we don't want the audio.
-            // No need to await — the engine teardown can race the rest
-            // of cancel() since we never read the result.
-            Task { _ = try? await self.recorder.stop() }
+            // Nothing is transcribed or pasted, but a real recording
+            // (≥ 1 s) is still kept in History — an ESC meant for
+            // another app mid-dictation must not destroy what was
+            // said. No need to await — the engine teardown can race
+            // the rest of cancel().
+            Task {
+                guard let buffer = try? await self.recorder.stop() else { return }
+                self.keepUntranscribedRecording(buffer, reason: "cancelled")
+            }
 
         case .starting:
             // AVAudioEngine can't be interrupted mid-prepare. The
@@ -688,10 +701,12 @@ final class DictationCoordinator {
 
         transcribeTask?.cancel()
         transcribeTask = nil
-        // A cancelled dictation leaves nothing behind.
+        // Cancelled mid-transcribe: keep a real recording as failed
+        // (Regenerate brings the text back); drop only a short tap.
         if let pendingHistoryID {
-            history.delete(id: pendingHistoryID)
-            self.pendingHistoryID = nil
+            let duration = history.entry(id: pendingHistoryID)?.duration ?? 0
+            settleHistory(pendingHistoryID, text: nil,
+                          failed: Self.mustKeepRecording(durationSeconds: duration))
         }
         transition(to: .idle)
     }
@@ -866,23 +881,42 @@ final class DictationCoordinator {
             || transcriber is NemotronStreamingTranscriber || transcriber is SenseVoiceTranscriber { backend = "local/ane" }
         else { backend = "api" }
         print("[ora] transcribe route=\(backend) model=\(selectedId)")
+        let durationSeconds = Double(buffer.frameLength) / Recorder.targetSampleRate
+        // The last live-preview frame, if any — kept on screen through
+        // the transcribing tail. A fallback for an empty final pass.
+        let previewFallback = overlay.state.partialText
+        Self.log.notice(
+            "dictation stop: model=\(selectedId, privacy: .public) duration=\(durationSeconds, format: .fixed(precision: 2))s rms=\(Self.rms(of: buffer), format: .fixed(precision: 4)) saved=\(historyID != nil)")
         transcribeTask?.cancel()
         transcribeTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let text = try await transcriber.transcribe(buffer)
+                var text = try await transcriber.transcribe(buffer)
 
                 // Cancelled mid-transcribe (by cancel()): coordinator
                 // has already transitioned to .idle. Do not paste, do
                 // not play the chime.
                 if Task.isCancelled { return }
 
+                // An empty result from a real recording used to vanish
+                // silently — pill gone, nothing pasted, history entry
+                // deleted — so the user lost what they said. Retry once
+                // (cheap, and covers a transient bad inference), then
+                // fall back to the live preview's last frame.
+                if text.isEmpty, Self.mustKeepRecording(durationSeconds: durationSeconds) {
+                    Self.log.notice("empty transcript for \(durationSeconds, format: .fixed(precision: 2))s recording; retrying")
+                    text = try await transcriber.transcribe(buffer)
+                    if Task.isCancelled { return }
+                    if text.isEmpty, !previewFallback.isEmpty {
+                        Self.log.notice("retry empty; using live-preview text")
+                        text = previewFallback
+                    }
+                }
+
                 // The transcriber holds main-actor isolation, so we're
-                // already back on main here. Empty result is treated
-                // as success-with-nothing-to-paste.
+                // already back on main here.
                 if text.isEmpty {
-                    self.settleHistory(historyID, text: nil, failed: false)
-                    self.transition(to: .idle)
+                    self.finishWithEmptyResult(historyID: historyID, durationSeconds: durationSeconds)
                     return
                 }
 
@@ -922,10 +956,17 @@ final class DictationCoordinator {
                     _ = Paster.requestTrust(prompt: true)
                 }
                 let newState = Self.stateForPipelineError(error)
+                Self.log.error("transcribe failed: \(String(describing: error), privacy: .public)")
+                // "Empty audio" from a recording long enough to hold
+                // speech is the same lost-dictation case as an empty
+                // transcript: keep the audio and say so.
+                if newState == .idle, historyID == self.pendingHistoryID {
+                    self.finishWithEmptyResult(historyID: historyID, durationSeconds: durationSeconds)
+                    return
+                }
                 // Still pending = the transcriber threw (a paste error
                 // comes after the entry was settled as a success).
-                // Empty audio is silent → drop; a real failure keeps
-                // the audio for Regenerate.
+                // A real failure keeps the audio for Regenerate.
                 if historyID != nil, historyID == self.pendingHistoryID {
                     self.settleHistory(historyID, text: nil, failed: newState != .idle)
                 }
@@ -933,6 +974,70 @@ final class DictationCoordinator {
             }
         }
     }
+
+    // MARK: - Keeping recordings
+
+    /// Recordings at least this long are deliberate speech and must
+    /// never be lost: with "Save recordings" on they always end up in
+    /// History — transcribed, failed, empty or cancelled alike — and an
+    /// empty transcript is retried and surfaced. Shorter ones are
+    /// accidental taps and may be dropped.
+    static let minSpeechSeconds = 1.0
+
+    /// Whether a `durationSeconds` recording must be kept (and an empty
+    /// transcript of it retried and surfaced). Pure.
+    static func mustKeepRecording(durationSeconds: Double) -> Bool {
+        durationSeconds >= minSpeechSeconds
+    }
+
+    /// Saves a recording that won't be transcribed (cancelled) to
+    /// History as failed, so Regenerate can still recover the text.
+    /// No-op for short taps or with "Save recordings" off.
+    private func keepUntranscribedRecording(_ buffer: AVAudioPCMBuffer, reason: String) {
+        let duration = Double(buffer.frameLength) / Recorder.targetSampleRate
+        guard preferences.saveHistory, Self.mustKeepRecording(durationSeconds: duration) else { return }
+        let modelId = preferences.selectedModelId ?? Preferences.defaultModelId
+        history.add(
+            samples: buffer.monoSamples(),
+            modelId: modelId,
+            modelName: modelName(for: modelId),
+            status: .failed
+        )
+        Self.log.notice("kept \(reason, privacy: .public) recording (\(duration, format: .fixed(precision: 2))s) in History")
+    }
+
+    /// Pill shown when a real recording produced no text. Mentions
+    /// History when the audio was kept there for Regenerate.
+    static func noSpeechMessage(savedToHistory: Bool) -> String {
+        savedToHistory ? "No text · audio saved in History" : "No speech detected"
+    }
+
+    /// Settles a dictation whose transcript came back empty. Short
+    /// recordings: silent, entry dropped (as before). Real recordings:
+    /// entry kept as failed (audio stays for Regenerate) and a pill
+    /// says so — the dictation must never just disappear.
+    private func finishWithEmptyResult(historyID: UUID?, durationSeconds: Double) {
+        guard Self.mustKeepRecording(durationSeconds: durationSeconds) else {
+            settleHistory(historyID, text: nil, failed: false)
+            transition(to: .idle)
+            return
+        }
+        Self.log.error("no text for \(durationSeconds, format: .fixed(precision: 2))s recording; kept=\(historyID != nil)")
+        settleHistory(historyID, text: nil, failed: true)
+        transition(to: .error(.generic(Self.noSpeechMessage(savedToHistory: historyID != nil))))
+    }
+
+    /// Root-mean-square level of a mono buffer, for the diagnostic log
+    /// line (≈0 means the mic delivered silence).
+    static func rms(of buffer: AVAudioPCMBuffer) -> Float {
+        guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return 0 }
+        let count = Int(buffer.frameLength)
+        var sum: Float = 0
+        for i in 0..<count { sum += channel[i] * channel[i] }
+        return (sum / Float(count)).squareRoot()
+    }
+
+    static let log = Logger(subsystem: "com.oceanai.ora", category: "dictation")
 
     // MARK: - History
 

@@ -43,6 +43,7 @@
 
 import AVFoundation
 @preconcurrency import FluidAudio
+import os
 
 @MainActor
 final class SenseVoiceTranscriber: Transcriber {
@@ -65,6 +66,8 @@ final class SenseVoiceTranscriber: Transcriber {
 
     /// Frame size for the pause search: 20 ms.
     nonisolated static let energyFrameSamples = 320
+
+    nonisolated private static let log = Logger(subsystem: "com.oceanai.ora", category: "sensevoice")
 
     private let downloader: FluidAudioDownloader
     private let loader = LazyLoader<SenseVoiceManager>()
@@ -94,7 +97,15 @@ final class SenseVoiceTranscriber: Transcriber {
                 if piece.count < Self.minPieceSamples {
                     piece.append(contentsOf: repeatElement(0, count: Self.minPieceSamples - piece.count))
                 }
-                pieces.append(try await manager.transcribe(audio: piece))
+                let result = try await manager.transcribeDetailed(audio: piece)
+                if result.text.isEmpty {
+                    // Diagnostic for "recorded but nothing came out":
+                    // the language tag says whether the model judged it
+                    // `nospeech` or decoded only tags.
+                    Self.log.notice(
+                        "empty piece: samples=\(piece.count) tags=\(result.tags.joined(separator: ","), privacy: .public)")
+                }
+                pieces.append(result.text)
             }
             return Self.join(pieces)
         } catch is CancellationError {
