@@ -9,7 +9,23 @@ Release notes for a given version are extracted from this file by
 `scripts/create-release.sh` and posted to the matching GitHub Release,
 so keep each version section self-contained and user-facing.
 
-## [0.8.0] - 2026-11-13
+## [0.8.1] - 2026-12-09
+
+### Fixed
+- **Dictations no longer disappear.** Sometimes a recording ended with
+  nothing pasted, no message and no History entry, so what you said
+  was lost. With "Save recordings" on, every dictation of 1 second or
+  longer is now kept in History, whatever happens:
+  - If the model returns no text, Ora retries once, then uses the
+    live-transcription text if it was showing. If there is still no
+    text, a "No text · audio saved in History" message appears and
+    the audio is kept. Use ⋯ › Regenerate With to get the text back.
+  - Pressing Esc while recording or transcribing still cancels (nothing
+    is pasted), but the audio is now kept in History as Failed instead
+    of being thrown away.
+  - Recordings shorter than 1 second (accidental taps) are still
+    ignored.
+
 
 ### Added
 - **History** (new Settings page): your last 25 dictations, stored on
