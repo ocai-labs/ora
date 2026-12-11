@@ -9,6 +9,19 @@ Release notes for a given version are extracted from this file by
 `scripts/create-release.sh` and posted to the matching GitHub Release,
 so keep each version section self-contained and user-facing.
 
+## [0.8.2] - 2026-12-10
+
+### Fixed
+- **SenseVoice no longer returns nothing for some recordings.** About
+  one dictation in four came back with no text ("No text · audio saved
+  in History"), and Regenerate couldn't fix it. The compact model Ora
+  used for SenseVoice was numerically unstable on those recordings;
+  Ora now uses its full-precision version, which transcribes them
+  correctly at the same speed. SenseVoice needs a one-time download of
+  the new version (944 MB) in Settings → Models; the old one (240 MB)
+  is deleted automatically. Recordings that failed before can be
+  recovered with Regenerate in History.
+
 ## [0.8.1] - 2026-12-09
 
 ### Fixed
