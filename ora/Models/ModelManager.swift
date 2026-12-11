@@ -99,7 +99,7 @@ final class ModelManager {
                 badge: nil,
                 accuracy: 5,
                 speed: 5,
-                size: "240 MB",
+                size: "944 MB",
                 language: "Chinese, Cantonese, English, Japanese, Korean",
                 isLocal: true,
                 isOnline: false,

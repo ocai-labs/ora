@@ -92,13 +92,24 @@ struct FluidAudioDownloader {
 
     // MARK: SenseVoice
 
-    /// int8 encoder: ~half the fp16 download, accuracy-neutral per
-    /// FluidAudio, ANE-resident. See SenseVoiceTranscriber.
-    static let senseVoicePrecision: SenseVoiceEncoderPrecision = .int8
+    /// fp32 encoder: the int8 and fp16 encoders overflow to NaN on some
+    /// recordings and decode them to nothing. See SenseVoiceTranscriber.
+    static let senseVoicePrecision: SenseVoiceEncoderPrecision = .fp32
 
-    /// Raw download from the HF tree listing (2026-11-12): int8 encoder
-    /// 236.5 MB + preprocessor 3.0 MB + vocab 0.4 MB ≈ 240 MB.
-    private static let senseVoiceTotalBytes: Int64 = 240 * 1000 * 1000
+    /// Measured on disk (2026-12-10): fp32 encoder 941.0 MB +
+    /// preprocessor 3.1 MB + vocab 0.4 MB ≈ 944 MB.
+    private static let senseVoiceTotalBytes: Int64 = 944 * 1000 * 1000
+
+    /// Deletes the int8 encoder ora ≤ 0.8.1 used (~226 MB) and the fp16
+    /// one FluidAudio defaults to, if either is on disk. Call only once
+    /// the fp32 encoder is in place.
+    nonisolated static func removeUnusedSenseVoiceEncoders() {
+        let fm = FileManager.default
+        for file in [ModelNames.SenseVoice.encoderInt8File, ModelNames.SenseVoice.encoderFile] {
+            let url = senseVoiceCacheDirectory.appendingPathComponent(file, isDirectory: true)
+            if fm.fileExists(atPath: url.path) { try? fm.removeItem(at: url) }
+        }
+    }
 
     static var senseVoiceCacheDirectory: URL {
         fluidAudioModelsDirectory.appendingPathComponent(Repo.senseVoiceSmall.folderName, isDirectory: true)

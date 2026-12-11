@@ -14,13 +14,21 @@
 //  of the buffer is cheap enough for the live preview's once-a-second
 //  loop.
 //
-//  ## int8, with inverse text normalisation
+//  ## fp32, with inverse text normalisation
 //
-//  The int8 encoder is ~240 MB (vs ~470 MB fp16) and FluidAudio reports
-//  it accuracy-neutral; both run on the ANE. `textNorm` 14 is FunASR's
-//  `withitn` query, which makes the model emit punctuation and digits —
-//  FluidAudio defaults to 15 (`woitn`, bare text), which reads badly
-//  as dictation.
+//  The fp32 encoder (~940 MB, GPU) is the only one that is reliable.
+//  The int8 (~240 MB) and fp16 (~470 MB) encoders compute in fp16 and,
+//  on roughly one recording in four, overflow to NaN logits: every
+//  frame's argmax is then blank 0, so the piece decodes to nothing —
+//  not even the `<|zh|>…` query tags — and it does so deterministically,
+//  so a retry or Regenerate can't recover it. This holds on the ANE,
+//  GPU and CPU alike, and doesn't track loudness. fp32 decodes those
+//  same recordings correctly and was as fast in testing (~255 ms for
+//  14 s of audio on both).
+//
+//  `textNorm` 14 is FunASR's `withitn` query, which makes the model
+//  emit punctuation and digits — FluidAudio defaults to 15 (`woitn`,
+//  bare text), which reads badly as dictation.
 //
 //  ## Long recordings
 //
@@ -231,6 +239,8 @@ final class SenseVoiceTranscriber: Transcriber {
                     let models = try await Task.detached {
                         try SenseVoiceModels.load(from: directory, precision: precision)
                     }.value
+                    // Reclaims the int8 encoder of ora ≤ 0.8.1 now that fp32 loaded.
+                    FluidAudioDownloader.removeUnusedSenseVoiceEncoders()
                     return SenseVoiceManager(models: models, textNorm: Self.textNormWithITN)
                 } catch {
                     throw TranscriberError.loadFailed(error)
